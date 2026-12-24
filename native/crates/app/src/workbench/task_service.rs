@@ -291,8 +291,9 @@ impl Workbench {
                             let code = ran.await.ok().flatten();
                             let _ = workbench.update(cx, |workbench, _| {
                                 // A task whose dependency failed never started, so no other end reaches the host, which
-                                // ignores a second one.
-                                if code != Some(0) {
+                                // ignores a second one. This end has only the task's id: it would end an instance that
+                                // still runs.
+                                if code != Some(0) && !workbench.tasks.active.iter().any(|active| active.task.id == id) {
                                     workbench.host.send("ExtHostTask", "$OnDidEndTask", vec![execution]);
                                 }
                                 workbench.tasks.requested.remove(&id)
@@ -1116,6 +1117,8 @@ fn shell_command_line(execution: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    use gpui::Entity;
+
     use super::*;
 
     #[test]
@@ -1294,52 +1297,82 @@ mod tests {
         assert_eq!((&started, &ended), (&reserved, &reserved), "a custom execution");
     }
 
+    /// A workbench whose folder's tasks.json has `tasks`, with their ids.
+    fn workbench_with_tasks<'a>(cx: &'a mut gpui::TestAppContext, dir: &Path, tasks: Value) -> (Entity<Workbench>, std::sync::mpsc::Receiver<crate::host_sync::HostMessage>, Vec<String>, &'a mut gpui::VisualTestContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+        std::fs::write(dir.join(".vscode/tasks.json"), json!({ "version": "2.0.0", "tasks": tasks }).to_string()).unwrap();
+        let workspace = config::workspace::Workspace { file: None, folders: vec![config::workspace::WorkspaceFolder::file(dir.to_path_buf(), "folder".into())], transient: false };
+        let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()))));
+        let (sender, host) = std::sync::mpsc::channel();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, Some(workspace), crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
+        let ids = workbench.update(cx, |workbench, _| {
+            workbench.tasks.matchers = crate::tasks::problem_matcher::Registry::new(&[]);
+            workbench.configured_tasks().into_iter().map(|task| task.id).collect()
+        });
+        (workbench, host, ids, cx)
+    }
+
+    /// The ids of the tasks that end when the process of `terminal` exits with `code`.
+    fn ended_by_exit(workbench: &Entity<Workbench>, host: &std::sync::mpsc::Receiver<crate::host_sync::HostMessage>, cx: &mut gpui::VisualTestContext, terminal: u32, code: i32) -> Vec<String> {
+        workbench.update_in(cx, |workbench, window, cx| workbench.task_process_exited(terminal, Some(code), window, cx));
+        cx.run_until_parked();
+        host.try_iter().filter(|message| message.method == "$OnDidEndTask").map(|message| message.args[0]["id"].as_str().unwrap().to_owned()).collect()
+    }
+
+    /// `$executeTask` of the task `id`, whose dependency exits with `code`: the ids of the tasks that end then.
+    fn ended_by_dependency(workbench: &Entity<Workbench>, host: &std::sync::mpsc::Receiver<crate::host_sync::HostMessage>, cx: &mut gpui::VisualTestContext, id: &str, code: i32) -> Vec<String> {
+        let request = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadTask", method: "$executeTask".into(), args: vec![json!({ "id": id, "workspaceFolder": {} })] };
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.handle_task_request(request, window, cx)));
+        let mut terminal = None;
+        for _ in 0..4 {
+            cx.run_until_parked();
+            // `_activateTaskProviders` waits for the host's answers.
+            for message in host.try_iter() {
+                if message.method == "$onDidStartTask" {
+                    terminal = message.args[1].as_u64();
+                } else if let Some(reply) = message.reply {
+                    let _ = reply.send(Ok(Value::Null));
+                }
+            }
+        }
+        ended_by_exit(workbench, host, cx, terminal.expect("the dependency started") as u32, code)
+    }
+
     /// mainThreadTask.ts `$executeTask` ends a task that never started because a dependency failed: the host has had
     /// its execution since `$getTaskExecution`. After a dependency that succeeds it sends nothing more, as upstream.
     #[gpui::test]
     fn a_task_whose_dependency_failed_ends_in_the_host(cx: &mut gpui::TestAppContext) {
-        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
-        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
         let dir = std::env::temp_dir().join(format!("rscode-failed-dependency-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".vscode")).unwrap();
-        std::fs::write(dir.join(".vscode/tasks.json"), r#"{ "version": "2.0.0", "tasks": [{ "label": "step", "type": "shell", "command": "exit 0" }, { "label": "all", "dependsOn": ["step"] }] }"#).unwrap();
-        let workspace = config::workspace::Workspace { file: None, folders: vec![config::workspace::WorkspaceFolder::file(dir.clone(), "folder".into())], transient: false };
-        let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()))));
-        let (sender, host) = std::sync::mpsc::channel();
-        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), Some(workspace), crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
-        let ids: Vec<String> = workbench.update(cx, |workbench, _| {
-            workbench.tasks.matchers = crate::tasks::problem_matcher::Registry::new(&[]);
-            workbench.configured_tasks().into_iter().map(|task| task.id).collect()
-        });
+        let (workbench, host, ids, cx) = workbench_with_tasks(cx, &dir, json!([{ "label": "step", "type": "shell", "command": "exit 0" }, { "label": "all", "dependsOn": ["step"] }]));
         let [step, all] = &ids[..] else { panic!("two tasks: {ids:?}") };
-        // The ids of the tasks that end when `step` exits with `code`.
-        let mut ended = |code: i32| {
-            let request = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadTask", method: "$executeTask".into(), args: vec![json!({ "id": all, "workspaceFolder": {} })] };
-            workbench.update_in(cx, |workbench, window, cx| drop(workbench.handle_task_request(request, window, cx)));
-            let mut terminal = None;
-            for _ in 0..4 {
-                cx.run_until_parked();
-                // `_activateTaskProviders` waits for the host's answers.
-                for message in host.try_iter() {
-                    if message.method == "$onDidStartTask" {
-                        terminal = message.args[1].as_u64();
-                    } else if let Some(reply) = message.reply {
-                        let _ = reply.send(Ok(Value::Null));
-                    }
-                }
-            }
-            let terminal = terminal.expect("the dependency started") as u32;
-            workbench.update_in(cx, |workbench, window, cx| workbench.task_process_exited(terminal, Some(code), window, cx));
-            cx.run_until_parked();
-            host.try_iter().filter(|message| message.method == "$OnDidEndTask").map(|message| message.args[0]["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
-        };
 
-        let failed = ended(1);
-        let succeeded = ended(0);
+        let failed = ended_by_dependency(&workbench, &host, cx, all, 1);
+        let succeeded = ended_by_dependency(&workbench, &host, cx, all, 0);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(failed, [step.clone(), all.clone()], "the dependency failed");
         assert_eq!(succeeded, [step.clone()], "the dependency succeeded");
+    }
+
+    /// The end of a run whose dependency failed names the task alone, so the host would end the instance that still
+    /// runs. terminalTaskSystem.ts `run` never gets there: it checks `instanceLimit` before the dependencies.
+    #[gpui::test]
+    fn a_failed_dependency_does_not_end_the_running_instance_in_the_host(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("rscode-failed-dependency-running-{}", std::process::id()));
+        let (workbench, host, ids, cx) = workbench_with_tasks(cx, &dir, json!([{ "label": "step", "type": "shell", "command": "exit 0" }, { "label": "build", "type": "shell", "command": "exit 0", "dependsOn": ["step"] }]));
+        let [step, build] = &ids[..] else { panic!("two tasks: {ids:?}") };
+
+        let first = ended_by_dependency(&workbench, &host, cx, build, 0);
+        let running: Vec<(String, u32)> = workbench.update(cx, |workbench, _| workbench.tasks.active.iter().map(|active| (active.task.id.clone(), active.terminal)).collect());
+        let second = ended_by_dependency(&workbench, &host, cx, build, 1);
+        let last = ended_by_exit(&workbench, &host, cx, running[0].1, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(first, [step.clone()]);
+        assert_eq!(running.iter().map(|(id, _)| id).collect::<Vec<_>>(), [build], "the first run started");
+        assert_eq!(second, [step.clone()], "the first run goes on");
+        assert_eq!(last, [build.clone()], "the first run ended");
     }
 
     /// terminalTaskSystem.ts `_executeCommand` resolves the matchers' `${workspaceFolder}` (`_collectMatcherVariables`)
