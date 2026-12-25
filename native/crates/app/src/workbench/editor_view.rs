@@ -578,7 +578,7 @@ impl Workbench {
 
     fn pill_tab_strip_background(&self) -> Rgba {
         let editor = self.color("editor.background");
-        self.theme.color("editorGroupHeader.tabsBackground").map_or(editor, |tabs| crate::theme::make_opaque(tabs, editor))
+        self.theme.color("editorGroupHeader.tabsBackground").map_or(editor, |tabs| self.theme.flattened(tabs, editor))
     }
 
     /// `--modern-ui-connected-tab-border`: a customized tab border, else `modernPanel.border` (1.148), the header's tabs
@@ -1916,11 +1916,11 @@ impl Workbench {
         let minimap_changed = self.minimap.info != minimap;
         self.editors.viewport = viewport;
         self.minimap.info = minimap;
-        // A reveal waits for the focused editor's layout, not one an unfocused editor drawn before it.
-        let reveal = if self.editors.drawn.is_none() { self.editors.reveal_after_layout.take() } else { None };
         let mut rewrapped = self.configure_word_wrap();
-        if let Some(line) = reveal {
-            self.editors.active_mut().expect("laid out only with an editor open").reveal_range(line, line, VerticalReveal::CenterIfOutsideViewport, viewport);
+        if let Some(editor) = self.editors.active_mut()
+            && let Some(line) = editor.reveal_after_layout.take()
+        {
+            editor.reveal_range(line, line, VerticalReveal::CenterIfOutsideViewport, viewport);
         }
         if let Some((metrics, window)) = window {
             for _ in 0..2 {
@@ -2634,7 +2634,7 @@ impl Workbench {
                 }
                 content = content.children(self.unicode_highlight_boxes(editor, index, unicode.as_ref(), char_width));
                 content = content.children(self.keybinding_mark_boxes(editor, index, |column| layout.x(column) * char_width));
-                content = content.children(self.marker_line_decorations(editor, index, char_width, |column| layout.x(column) * char_width));
+                content = content.children(self.marker_line_decorations(editor, index, char_width, &layout));
                 content = content.children(find_matches);
                 content = content.children(self.linked_editing_empty_boxes(editor, index, |column| layout.x(column) * char_width));
                 content = content.children(self.comment_range_highlights(editor, index, char_width, window));
@@ -2655,7 +2655,8 @@ impl Workbench {
                     .map(|(start, end, _)| start..end)
                     .collect();
                 let rendered_len = line_overflow(text, self.stop_rendering_line_after).map_or(text.chars().count(), |(limit, _, _)| limit);
-                let marks = whitespace_marks(text, render_whitespace, &selected, rendered_len);
+                let mut marks = whitespace_marks(text, render_whitespace, &selected, rendered_len);
+                marks.retain(|mark| !layout.is_hidden(*mark));
                 if !marks.is_empty() {
                     let marks: Vec<_> = marks.into_iter().map(|mark| (layout.char_x(mark) * char_width, text.chars().nth(mark) == Some('\t'))).collect();
                     content = content.child(whitespace_canvas(marks, char_width, line_height, whitespace_color));
@@ -3369,9 +3370,8 @@ impl Workbench {
         let border = self.theme.color("editorOverviewRuler.border").filter(|_| !in_multi_diff);
         let background = self.overview_ruler_background(editor);
         // editorOptions.ts `computeLayout`: the overview ruler is as wide as the vertical scrollbar.
-        let Viewport { top_whitespace, line_height, vertical_scrollbar_width: ruler_width, .. } = self.editors.viewport;
-        let zones = editor.shown_zones();
-        let line_top = move |line: usize| top_whitespace + line as f32 * line_height + zones.iter().filter(|zone| zone.0 <= line).map(|zone| zone.1).sum::<f32>();
+        let Viewport { line_height, vertical_scrollbar_width: ruler_width, .. } = self.editors.viewport;
+        let line_top = editor.line_tops(self.editors.viewport);
         canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
